@@ -1,11 +1,11 @@
 import time
 from datetime import datetime
-import os
 from src.tasks.celery_app import celery_app
 from src.graph.workflow import audit_graph
 from src.core.db.database import SessionLocal, init_db
 from src.core.db.models import AuditSession, DetectedIssue, RepairAttempt, ExecutionLog, PlatformMetric
 from src.core.logger import logger
+from src.tasks.repository_sync import sync_repository
 
 
 @celery_app.task(name="execute_audit_workflow_task")
@@ -23,52 +23,26 @@ def execute_audit_workflow_task(audit_session_id: str, repo_path: str, repo_name
         session.status = "RUNNING"
         db.commit()
 
-    # Handle Remote Repository Workspace Caching & Fast Incremental Fetch
-    work_dir = repo_path
-    if repo_path.startswith("http://") or repo_path.startswith("https://") or repo_path.startswith("git@"):
-        import tempfile
-        import subprocess
-        
-        # Create a stable cached directory based on repository name
-        safe_repo_folder = repo_name.replace("/", "_").replace("\\", "_")
-        cache_base_dir = os.path.join(tempfile.gettempdir(), "ci_agent_cache", safe_repo_folder)
-        os.makedirs(cache_base_dir, exist_ok=True)
-        
-        logger.info(f"[Celery] Syncing repository workspace at {cache_base_dir}...")
-        try:
-            if not os.path.exists(os.path.join(cache_base_dir, ".git")):
-                # First time: Shallow clone with depth 50 for speed
-                logger.info(f"[Celery] Performing shallow clone of {repo_path}...")
-                subprocess.run(["git", "clone", "--depth", "50", repo_path, cache_base_dir], check=True, capture_output=True, text=True)
-            else:
-                # Subsequent runs: Fast incremental fetch of new commits only
-                logger.info("[Celery] Cache hit! Executing fast git fetch...")
-                subprocess.run(["git", "fetch", "--depth", "50", "origin"], cwd=cache_base_dir, check=True, capture_output=True, text=True)
-                subprocess.run(["git", "reset", "--hard", "origin/main"], cwd=cache_base_dir, capture_output=True, text=True)
-
-            if commit_sha and commit_sha != "head":
-                subprocess.run(["git", "checkout", commit_sha], cwd=cache_base_dir, check=True, capture_output=True, text=True)
-
-            work_dir = cache_base_dir
-        except Exception as clone_err:
-            logger.error(f"[Celery] Git workspace sync failed: {clone_err}")
-            work_dir = repo_path
-
-    initial_state = {
-        "audit_session_id": audit_session_id,
-        "repo_path": work_dir,
-        "repo_name": repo_name,
-        "commit_sha": commit_sha,
-        "issues": [],
-        "dependency_graph": {},
-        "repo_metadata": {},
-        "file_backups": {},
-        "retry_count": 0,
-        "max_retries": 3,
-        "execution_logs": [],
-        "validation_status": "PENDING"
-    }
     try:
+        work_dir = repo_path
+        if repo_path.startswith(("http://", "https://", "git@")):
+            logger.info(f"[Celery] Syncing remote repository {repo_name} at commit {commit_sha or 'head'}...")
+            work_dir = sync_repository(repo_path, repo_name, commit_sha)
+
+        initial_state = {
+            "audit_session_id": audit_session_id,
+            "repo_path": work_dir,
+            "repo_name": repo_name,
+            "commit_sha": commit_sha,
+            "issues": [],
+            "dependency_graph": {},
+            "repo_metadata": {},
+            "file_backups": {},
+            "retry_count": 0,
+            "max_retries": 3,
+            "execution_logs": [],
+            "validation_status": "PENDING"
+        }
         final_state = audit_graph.invoke(initial_state)
         duration = time.time() - start_time
         
