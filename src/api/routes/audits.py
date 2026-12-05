@@ -1,10 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import Optional
 from sqlalchemy.orm import Session
 from src.core.db.database import get_db
 from src.core.db.models import AuditSession, Repository, DetectedIssue, RepairAttempt, ExecutionLog
 from src.tasks.audit_tasks import execute_audit_workflow_task
+from src.core.logger import logger
 
 router = APIRouter(prefix="/audits", tags=["audits"])
 
@@ -38,11 +40,15 @@ def trigger_audit(req: TriggerAuditRequest, db: Session = Depends(get_db)):
     db.refresh(session)
 
     try:
-        execute_audit_workflow_task.apply(
-            args=[session.id, req.repo_path, req.repo_name, req.commit_sha]
+        execute_audit_workflow_task.delay(
+            str(session.id), req.repo_path, req.repo_name, req.commit_sha
         )
     except Exception as e:
-        logger.warning(f"Celery dispatch failed: {e}")
+        logger.exception(f"Celery dispatch failed for audit {session.id}: {e}")
+        session.status = "FAILED"
+        session.finished_at = datetime.utcnow()
+        db.commit()
+        raise HTTPException(status_code=503, detail="Could not queue audit task") from e
 
     return {"audit_session_id": session.id, "status": "PENDING"}
 
